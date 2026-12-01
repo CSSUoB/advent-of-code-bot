@@ -152,6 +152,7 @@ def get_players(year: int = CURRENT_YEAR) -> list[Player]:
         data = json.loads(page)
 
         delta_data = extract_delta_data(data)
+
         # Extract the data from the JSON, it's a mess
         players: list[Player] = [
             (
@@ -199,8 +200,11 @@ async def in_bot_channel(context: discord.ApplicationContext) -> bool:
     channel = None
     if context.guild is not None:
         channel = discord.utils.find(lambda c: CHANNEL_NAME in c.name, context.guild.text_channels)
+
     where = channel.mention if channel is not None else f"#{CHANNEL_NAME}"
+
     await context.respond(f"This bot only accepts commands from the channel: {where}", ephemeral=True)
+
     return False
 
 
@@ -218,13 +222,11 @@ async def output_leaderboard(
     await context.respond(f"```{output_str}```")
 
 
-# Create the bot. It only has slash commands
 bot = discord.Bot(intents=discord.Intents.default())
 
 
 @bot.event
 async def on_ready() -> None:
-    # py-cord registers the slash commands itself when it connects, so no manual sync is needed
     user_name = bot.user.name if bot.user is not None else "Bot"
     logger.info(f"{user_name} has connected to Discord")
     logger.info(f"Channels: {', '.join([str(guild.name) for guild in bot.guilds])}")
@@ -362,12 +364,16 @@ async def keen(context: discord.ApplicationContext) -> None:
     """Responds with today's keenest bean"""
     if not await in_bot_channel(context):
         return
+
     logger.info("Keenest bean requested")
 
     await context.defer()
+
     all_players = get_players(CURRENT_YEAR)
+
     # Calculate the highest number of stars gained by anyone in the leaderboard
     max_stars = max(all_players, key=lambda t: t[2])[2]
+
     # Get list of players with max stars
     players = [(i, player) for i, player in enumerate(all_players) if player[2] == max_stars]
 

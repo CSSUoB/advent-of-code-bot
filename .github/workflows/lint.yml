@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10
         with:
-          python-version: "3.12"
+          python-version: "3.15"
           enable-cache: true
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - run: uv sync --locked

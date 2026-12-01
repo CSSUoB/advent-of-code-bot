@@ -23,7 +23,7 @@ You can put these in a .env file in the repo directory as it uses dotenv (See [h
 
 #### Manually
 
-Install [uv](https://docs.astral.sh/uv/), then run the main file (uv installs the dependencies, and Python 3.12 to 3.14 if needed):
+Install [uv](https://docs.astral.sh/uv/), then run the main file (uv installs the dependencies, and Python 3.15 if needed):
 
     uv run src/main.py
 

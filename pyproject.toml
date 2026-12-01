@@ -2,8 +2,9 @@
 name = "advent-of-code-bot"
 version = "0.1.0"
 description = "A simple Discord bot for Advent Of Code"
-# 3.12 matches the Docker image and mypy target; py-cord 2.8 supports up to 3.14
-requires-python = ">=3.12,<3.15"
+# py-cord 2.8 says it needs Python <3.15, but uv ignores that upper limit and it works on 3.15
+# (same as TeX-Bot). Official 3.15 support is planned for py-cord 2.9.
+requires-python = "==3.15.*"
 dependencies = [
     "py-cord>=2.8.1",
     "python-dotenv>=1.2.1",
@@ -26,7 +27,7 @@ src = ["src"]
 select = ["E", "F", "W", "I", "UP", "B", "SIM"]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.15"
 strict = true
 files = ["src"]
 # py-cord's bridge_command decorator has no type hints

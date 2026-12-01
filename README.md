@@ -1,4 +1,4 @@
-# advent-of-code-bot [![Latest release](https://travis-ci.com/Danyc0/advent-of-code-bot.svg?branch=main)](https://travis-ci.com/Danyc0/advent-of-code-bot)
+# advent-of-code-bot [![Lint](https://github.com/CSSUoB/advent-of-code-bot/actions/workflows/lint.yml/badge.svg)](https://github.com/CSSUoB/advent-of-code-bot/actions/workflows/lint.yml)
 A simple Discord bot for Advent Of Code
 
 ## Getting started
@@ -23,13 +23,9 @@ You can put these in a .env file in the repo directory as it uses dotenv (See [h
 
 #### Manually
 
-First install the dependencies:
+Install [uv](https://docs.astral.sh/uv/), then run the main file (uv installs the dependencies, and Python 3.15 if needed):
 
-    pip install -U Discord.py python-dotenv
-
-Then run the main file:
-
-    python src/main.py
+    uv run src/main.py
 
 ## Contributions
 
@@ -37,5 +33,9 @@ In short, patches welcome.
 
 If you raise a PR, I'll test it, give some feedback and then (eventually) merge it.
 
-This project aims to follow PEP8, but with a line length of 120 characters, and [PEP8 Speaks](https://github.com/OrkoHunter/pep8speaks/) and [Travis CI](https://travis-ci.com/Danyc0/advent-of-code-bot) will perk up in the comments of your PR if you go against this.
+Code is checked with [ruff](https://docs.astral.sh/ruff/) (lint and format, line length 120) and [mypy](https://mypy-lang.org/) (strict). GitHub Actions runs these on every PR. To run them locally:
+
+    uv run ruff check
+    uv run ruff format
+    uv run mypy
 

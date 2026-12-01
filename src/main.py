@@ -9,7 +9,6 @@ from logging import Logger
 from typing import Any, TypedDict
 
 import discord
-from discord.ext import bridge
 from dotenv import load_dotenv
 
 # py-cord does not set up logging itself, so do it here (same format discord.py used)
@@ -59,9 +58,6 @@ class DeltaStats(TypedDict):
 
 # (name, local score, stars, last star timestamp, completion_day_level, member id, delta stats)
 Player = tuple[str, int, int, int, dict[str, Any], int, DeltaStats]
-
-# Commands get one of these, depending on whether they were used as a slash command or a ! command
-CommandContext = bridge.BridgeExtContext | bridge.BridgeApplicationContext
 
 
 class DailyDelta(TypedDict):
@@ -194,15 +190,7 @@ def get_players(year: int = CURRENT_YEAR) -> list[Player]:
     return players_cache[year][1]
 
 
-async def send(context: CommandContext, content: str, *, ephemeral: bool = False) -> None:
-    # Slash commands must answer the interaction; ! commands send a plain message as before
-    if isinstance(context, bridge.BridgeApplicationContext):
-        await context.respond(content, ephemeral=ephemeral)
-    else:
-        await context.send(content)
-
-
-async def in_bot_channel(context: CommandContext) -> bool:
+async def in_bot_channel(context: discord.ApplicationContext) -> bool:
     # Only respond if used in a channel containing CHANNEL_NAME, otherwise say where to go
     # DM channels have no name, so they count as the wrong channel
     if CHANNEL_NAME in (getattr(context.channel, "name", None) or ""):
@@ -212,24 +200,26 @@ async def in_bot_channel(context: CommandContext) -> bool:
     if context.guild is not None:
         channel = discord.utils.find(lambda c: CHANNEL_NAME in c.name, context.guild.text_channels)
     where = channel.mention if channel is not None else f"#{CHANNEL_NAME}"
-    await send(context, f"This bot only accepts commands from the channel: {where}", ephemeral=True)
+    await context.respond(f"This bot only accepts commands from the channel: {where}", ephemeral=True)
     return False
 
 
-async def output_leaderboard(context: CommandContext, leaderboard_lst: list[str], title: str | None = None) -> None:
+async def output_leaderboard(
+    context: discord.ApplicationContext, leaderboard_lst: list[str], title: str | None = None
+) -> None:
     output_str = "" if title is None else title
 
     for player in leaderboard_lst:
         if len(output_str) + len(player) > MAX_MESSAGE_LEN:
-            await send(context, f"```{output_str}```")
+            await context.respond(f"```{output_str}```")
             output_str = ""
         output_str += player
 
-    await send(context, f"```{output_str}```")
+    await context.respond(f"```{output_str}```")
 
 
-# Create the bot and specify to only look for messages starting with '!'
-bot = bridge.Bot(intents=discord.Intents.all(), command_prefix="!")
+# Create the bot. It only has slash commands
+bot = discord.Bot(intents=discord.Intents.default())
 
 
 @bot.event
@@ -240,9 +230,9 @@ async def on_ready() -> None:
     logger.info(f"Channels: {', '.join([str(guild.name) for guild in bot.guilds])}")
 
 
-@bot.bridge_command(name="leaderboard")
+@bot.slash_command(name="leaderboard")
 async def leaderboard(
-    context: CommandContext, num_players: int = 20, year: int = CURRENT_YEAR, delta: bool = False
+    context: discord.ApplicationContext, num_players: int = 20, year: int = CURRENT_YEAR, delta: bool = False
 ) -> None:
     """Responds with the current leaderboard"""
     if not await in_bot_channel(context):
@@ -257,7 +247,7 @@ async def leaderboard(
     players = get_players(year)[:num_players]
 
     if len(players) == 0:
-        await send(context, f"```Could not find a leaderboard for {year}```")
+        await context.respond(f"```Could not find a leaderboard for {year}```")
         return
 
     # Get string lengths for the format string
@@ -327,7 +317,7 @@ async def leaderboard(
             )
 
     if not ranking:
-        await send(context, f"```No one has completed any stars yet for {year}```")
+        await context.respond(f"```No one has completed any stars yet for {year}```")
         return
 
     await output_leaderboard(
@@ -335,8 +325,8 @@ async def leaderboard(
     )
 
 
-@bot.bridge_command(name="rank")
-async def rank(context: CommandContext, name: str, year: int = CURRENT_YEAR) -> None:
+@bot.slash_command(name="rank")
+async def rank(context: discord.ApplicationContext, name: str, year: int = CURRENT_YEAR) -> None:
     """Responds with the current ranking of the supplied player"""
     if not await in_bot_channel(context):
         return
@@ -364,11 +354,11 @@ async def rank(context: CommandContext, name: str, year: int = CURRENT_YEAR) -> 
         result += "```"
     else:
         result = "Whoops, it looks like I can't find that player, are you sure they're playing?"
-    await send(context, result)
+    await context.respond(result)
 
 
-@bot.bridge_command(name="keen")
-async def keen(context: CommandContext) -> None:
+@bot.slash_command(name="keen")
+async def keen(context: discord.ApplicationContext) -> None:
     """Responds with today's keenest bean"""
     if not await in_bot_channel(context):
         return
@@ -396,11 +386,13 @@ async def keen(context: CommandContext) -> None:
         star_time=time.strftime("%H:%M %d/%m", time.localtime(player[3])),
     )
     result += "```"
-    await send(context, result)
+    await context.respond(result)
 
 
-@bot.bridge_command(name="daily")
-async def daily(context: CommandContext, day: str | None = None, year: int = CURRENT_YEAR, delta: bool = False) -> None:
+@bot.slash_command(name="daily")
+async def daily(
+    context: discord.ApplicationContext, day: str | None = None, year: int = CURRENT_YEAR, delta: bool = False
+) -> None:
     """Will give the daily leaderboard for specified day"""
     # The default day calculation cannot be in the function default value because the default
     # value is evaluated when the program is started, not when the function is called
@@ -513,7 +505,7 @@ async def daily(context: CommandContext, day: str | None = None, year: int = CUR
 
     if not ranking:
         result = "```No Scores for this day yet```"
-        await send(context, result)
+        await context.respond(result)
     else:
         await output_leaderboard(
             context=context,
@@ -522,8 +514,8 @@ async def daily(context: CommandContext, day: str | None = None, year: int = CUR
         )
 
 
-@bot.bridge_command(name="stars")
-async def stars(context: CommandContext, day: str | None = None, year: int = CURRENT_YEAR) -> None:
+@bot.slash_command(name="stars")
+async def stars(context: discord.ApplicationContext, day: str | None = None, year: int = CURRENT_YEAR) -> None:
     """Will give the time of completion of each star for specified day"""
     # The default day calculation cannot be in the function default value because the default
     # value is evaluated when the program is started, not when the function is called
@@ -567,7 +559,7 @@ async def stars(context: CommandContext, day: str | None = None, year: int = CUR
     # Outputs data
     if not final_table:
         result = "```No Scores for this day yet```"
-        await send(context, result)
+        await context.respond(result)
     else:
         # Get string lengths for the format string
         max_name_len = len(max(final_table, key=lambda t: len(t[0]))[0])

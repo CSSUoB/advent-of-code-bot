@@ -28,5 +28,4 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM"]
 python_version = "3.15"
 strict = true
 files = ["src"]
-untyped_calls_exclude = ["discord.ext.bridge"]
-disallow_untyped_decorators = false
+untyped_calls_exclude = ["discord.bot"]

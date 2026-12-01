@@ -1,18 +1,23 @@
-import os
-import time
 import datetime
 import json
+import logging
+import os
+import time
+import urllib.error
 import urllib.request
-from dotenv import load_dotenv
+from logging import Logger
+from typing import Any, TypedDict
 
 import discord
-from discord.ext import commands
+from discord.ext import bridge
+from dotenv import load_dotenv
 
-import logging
-from logging import Logger
-
-from typing import Optional
-
+# py-cord does not set up logging itself, so do it here (same format discord.py used)
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] [%(levelname)-8s] %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
 logger: Logger = logging.getLogger("advent-of-code-bot")
 
 load_dotenv()
@@ -33,21 +38,46 @@ POLL_MINS = 15
 MAX_MESSAGE_LEN = 2000 - 6
 
 PLAYER_STR_FORMAT = "{rank:2}) {name:{name_pad}} ({points:{points_pad}}) {stars:{stars_pad}}* ({star_time})\n"
-PLAYER_STR_FORMAT_DELTA = "{rank:2}) {name:{name_pad}} ({delta_points:{delta_points_pad}}) {stars:{stars_pad}}* Δ mean: {delta_mean:{delta_mean_pad}} median: {delta_median:{delta_median_pad}}\n"
-PLAYER_STR_FORMAT_DELTA_DAILY = "{rank:2}) {name:{name_pad}} ({delta_points:{delta_points_pad}}) 2* Δ {delta:{delta_pad}}\n"
+PLAYER_STR_FORMAT_DELTA = (
+    "{rank:2}) {name:{name_pad}} ({delta_points:{delta_points_pad}}) {stars:{stars_pad}}* "
+    "Δ mean: {delta_mean:{delta_mean_pad}} median: {delta_median:{delta_median_pad}}\n"
+)
+PLAYER_STR_FORMAT_DELTA_DAILY = (
+    "{rank:2}) {name:{name_pad}} ({delta_points:{delta_points_pad}}) 2* Δ {delta:{delta_pad}}\n"
+)
 PLAYER_STR_FORMAT_NOPOINTS = "{rank:2}) {name:{name_pad}} {stars:{stars_pad}}* ({star_time})\n"
 URL_STR_FORMAT = "https://adventofcode.com/{year}/leaderboard/private/view/{leaderboard_id}.json"
 
 USER_AGENT = "github.com/CSSUoB/advent-of-code-bot by cssoc@cs.bham.ac.uk"
 
-players_cache = {}
+
+class DeltaStats(TypedDict):
+    mean: int | None
+    median: int | None
+    score: int
+
+
+# (name, local score, stars, last star timestamp, completion_day_level, member id, delta stats)
+Player = tuple[str, int, int, int, dict[str, Any], int, DeltaStats]
+
+# Commands get one of these, depending on whether they were used as a slash command or a ! command
+CommandContext = bridge.BridgeExtContext | bridge.BridgeApplicationContext
+
+
+class DailyDelta(TypedDict):
+    player: Player
+    score: int
+    delta: int
+
+
+players_cache: dict[int, tuple[float, list[Player]]] = {}
 
 
 def get_url(year: int) -> str:
     return URL_STR_FORMAT.format(year=year, leaderboard_id=LEADERBOARD_ID)
 
 
-def pretty_time(seconds: Optional[int]) -> str:
+def pretty_time(seconds: int | None) -> str:
     if not seconds:
         return "N/A"
 
@@ -68,9 +98,9 @@ def pretty_time(seconds: Optional[int]) -> str:
     return "".join(parts)
 
 
-def extract_delta_data(data):
-    days = {i: [] for i in range(1, 26)}
-    members = {}
+def extract_delta_data(data: dict[str, Any]) -> dict[int, DeltaStats]:
+    days: dict[int, list[tuple[int, int]]] = {i: [] for i in range(1, 26)}
+    members: dict[int, DeltaStats] = {}
 
     for member in data["members"].values():
         delta_times = []
@@ -87,19 +117,20 @@ def extract_delta_data(data):
         median = delta_times[len(delta_times) // 2] if delta_times else None
         members[member_id] = {"mean": mean, "median": median, "score": 0}
 
-    for day, deltas in days.items():
+    for deltas in days.values():
         if not deltas:
             continue
 
         deltas.sort(key=lambda x: x[1])
         for rank, (member_id, _) in enumerate(deltas):
             score = len(data["members"]) - rank
-            members[member_id]["score"] += (score * 2)  # multiply by two to make delta scores easier to compare to real scores
+            # multiply by two to make delta scores easier to compare to real scores
+            members[member_id]["score"] += score * 2
 
     return members
 
 
-def get_players(year: int = CURRENT_YEAR):
+def get_players(year: int = CURRENT_YEAR) -> list[Player]:
     global players_cache
     now = time.time()
     debug_msg = "Got Leaderboard From Cache"
@@ -126,7 +157,7 @@ def get_players(year: int = CURRENT_YEAR):
 
         delta_data = extract_delta_data(data)
         # Extract the data from the JSON, it's a mess
-        players = [
+        players: list[Player] = [
             (
                 member["name"],
                 member["local_score"],
@@ -163,43 +194,70 @@ def get_players(year: int = CURRENT_YEAR):
     return players_cache[year][1]
 
 
-async def output_leaderboard(context, leaderboard_lst, title=None) -> None:
+async def send(context: CommandContext, content: str, *, ephemeral: bool = False) -> None:
+    # Slash commands must answer the interaction; ! commands send a plain message as before
+    if isinstance(context, bridge.BridgeApplicationContext):
+        await context.respond(content, ephemeral=ephemeral)
+    else:
+        await context.send(content)
+
+
+async def in_bot_channel(context: CommandContext) -> bool:
+    # Only respond if used in a channel containing CHANNEL_NAME, otherwise say where to go
+    # DM channels have no name, so they count as the wrong channel
+    if CHANNEL_NAME in (getattr(context.channel, "name", None) or ""):
+        return True
+
+    channel = None
+    if context.guild is not None:
+        channel = discord.utils.find(lambda c: CHANNEL_NAME in c.name, context.guild.text_channels)
+    where = channel.mention if channel is not None else f"#{CHANNEL_NAME}"
+    await send(context, f"This bot only accepts commands from the channel: {where}", ephemeral=True)
+    return False
+
+
+async def output_leaderboard(context: CommandContext, leaderboard_lst: list[str], title: str | None = None) -> None:
     output_str = "" if title is None else title
 
-    for i, player in enumerate(leaderboard_lst):
+    for player in leaderboard_lst:
         if len(output_str) + len(player) > MAX_MESSAGE_LEN:
-            await context.send(f"```{output_str}```")
+            await send(context, f"```{output_str}```")
             output_str = ""
         output_str += player
 
-    await context.send(f"```{output_str}```")
+    await send(context, f"```{output_str}```")
 
 
 # Create the bot and specify to only look for messages starting with '!'
-bot = commands.Bot(intents=discord.Intents.all(), command_prefix="!")
+bot = bridge.Bot(intents=discord.Intents.all(), command_prefix="!")
 
 
 @bot.event
 async def on_ready() -> None:
-    await bot.tree.sync()
-
-    logger.info(f"{bot.user.name} has connected to Discord")
+    # py-cord registers the slash commands itself when it connects, so no manual sync is needed
+    user_name = bot.user.name if bot.user is not None else "Bot"
+    logger.info(f"{user_name} has connected to Discord")
     logger.info(f"Channels: {', '.join([str(guild.name) for guild in bot.guilds])}")
 
-@bot.hybrid_command(name="leaderboard", help="Responds with the current leaderboard")
-async def leaderboard(context, num_players: int = 20, year: int = CURRENT_YEAR, delta: bool = False) -> None:
-    # Only respond if used in a channel containing CHANNEL_NAME
-    if CHANNEL_NAME not in context.channel.name:
+
+@bot.bridge_command(name="leaderboard")
+async def leaderboard(
+    context: CommandContext, num_players: int = 20, year: int = CURRENT_YEAR, delta: bool = False
+) -> None:
+    """Responds with the current leaderboard"""
+    if not await in_bot_channel(context):
         return
 
     if num_players < 1:
         return
 
     logger.info("Leaderboard requested")
+    # Fetching from AoC can take longer than the 3 seconds Discord allows for a slash command reply
+    await context.defer()
     players = get_players(year)[:num_players]
 
     if len(players) == 0:
-        await context.send(f"```Could not find a leaderboard for {year}```")
+        await send(context, f"```Could not find a leaderboard for {year}```")
         return
 
     # Get string lengths for the format string
@@ -212,9 +270,7 @@ async def leaderboard(context, num_players: int = 20, year: int = CURRENT_YEAR, 
         pretty_time(
             max(
                 players,
-                key=lambda t: len(pretty_time(t[6]["mean"]))
-                if t[6]["mean"] is not None
-                else 0,
+                key=lambda t: len(pretty_time(t[6]["mean"])) if t[6]["mean"] is not None else 0,
             )[6]["mean"]
         )
     )
@@ -222,9 +278,7 @@ async def leaderboard(context, num_players: int = 20, year: int = CURRENT_YEAR, 
         pretty_time(
             max(
                 players,
-                key=lambda t: len(pretty_time(t[6]["median"]))
-                if t[6]["median"] is not None
-                else 0,
+                key=lambda t: len(pretty_time(t[6]["median"])) if t[6]["median"] is not None else 0,
             )[6]["median"]
         )
     )
@@ -234,8 +288,7 @@ async def leaderboard(context, num_players: int = 20, year: int = CURRENT_YEAR, 
         for i, player in enumerate(players):
             if (
                 player[2] != 0
-                or datetime.datetime(CURRENT_YEAR, 12, 2) + datetime.timedelta(hours=5)
-                > datetime.datetime.now()
+                or datetime.datetime(CURRENT_YEAR, 12, 2) + datetime.timedelta(hours=5) > datetime.datetime.now()
             ):
                 ranking.append(
                     PLAYER_STR_FORMAT.format(
@@ -246,18 +299,16 @@ async def leaderboard(context, num_players: int = 20, year: int = CURRENT_YEAR, 
                         points_pad=max_points_len,
                         stars=player[2],
                         stars_pad=max_stars_len,
-                        star_time=time.strftime(
-                            "%H:%M %d/%m", time.localtime(player[3])
-                        ),
+                        star_time=time.strftime("%H:%M %d/%m", time.localtime(player[3])),
                     )
                 )
     else:
-        players = (players.copy())  # we don't want to mutate the original cached player list
+        players = players.copy()  # we don't want to mutate the original cached player list
         players.sort(key=lambda tup: tup[3])
         players.sort(key=lambda tup: tup[2], reverse=True)
         players.sort(key=lambda tup: tup[6]["score"], reverse=True)
         for i, player in enumerate(players):
-            if (player[6]["score"] == 0):  # minimum requirement for leaderboard is a gold star (score > 0)
+            if player[6]["score"] == 0:  # minimum requirement for leaderboard is a gold star (score > 0)
                 continue
             ranking.append(
                 PLAYER_STR_FORMAT_DELTA.format(
@@ -276,35 +327,29 @@ async def leaderboard(context, num_players: int = 20, year: int = CURRENT_YEAR, 
             )
 
     if not ranking:
-        await context.send(f"```No one has completed any stars yet for {year}```")
+        await send(context, f"```No one has completed any stars yet for {year}```")
         return
 
     await output_leaderboard(
-        context=context,
-        leaderboard_lst=ranking,
-        title=f"{'Delta ' if delta else ''}Leaderboard for {year}:\n"
+        context=context, leaderboard_lst=ranking, title=f"{'Delta ' if delta else ''}Leaderboard for {year}:\n"
     )
 
 
-@bot.hybrid_command(name="rank", help="Responds with the current ranking of the supplied player")
-async def rank(context, name: str, year: int = CURRENT_YEAR) -> None:
-    # Only respond if used in a channel containing CHANNEL_NAME
-    if CHANNEL_NAME not in context.channel.name:
-        await context.respond(f"This bot only accepts commands from the channel: <#{CHANNEL_NAME}>")
+@bot.bridge_command(name="rank")
+async def rank(context: CommandContext, name: str, year: int = CURRENT_YEAR) -> None:
+    """Responds with the current ranking of the supplied player"""
+    if not await in_bot_channel(context):
         return
 
     logger.info(f"Rank requested for: {name}")
+    await context.defer()
     players = get_players(year)
 
     # Get the player with the matching name (case-insensitive)
-    players = [
-        (i, player)
-        for i, player in enumerate(players)
-        if player[0].upper() == name.upper()
-    ]
-    if players:
+    matches = [(i, player) for i, player in enumerate(players) if player[0].upper() == name.upper()]
+    if matches:
         # Assume there was only one match
-        i, player = players[0]
+        i, player = matches[0]
         result = "```"
         result += PLAYER_STR_FORMAT.format(
             rank=i + 1,
@@ -319,23 +364,22 @@ async def rank(context, name: str, year: int = CURRENT_YEAR) -> None:
         result += "```"
     else:
         result = "Whoops, it looks like I can't find that player, are you sure they're playing?"
-    await context.send(result)
+    await send(context, result)
 
 
-@bot.hybrid_command(name="keen", help="Responds with today's keenest bean")
-async def keen(context) -> None:
-    # Only respond if used in a channel containing CHANNEL_NAME
-    if CHANNEL_NAME not in context.channel.name:
+@bot.bridge_command(name="keen")
+async def keen(context: CommandContext) -> None:
+    """Responds with today's keenest bean"""
+    if not await in_bot_channel(context):
         return
     logger.info("Keenest bean requested")
 
+    await context.defer()
     all_players = get_players(CURRENT_YEAR)
     # Calculate the highest number of stars gained by anyone in the leaderboard
     max_stars = max(all_players, key=lambda t: t[2])[2]
     # Get list of players with max stars
-    players = [
-        (i, player) for i, player in enumerate(all_players) if player[2] == max_stars
-    ]
+    players = [(i, player) for i, player in enumerate(all_players) if player[2] == max_stars]
 
     # Find the first person who got the max stars
     i, player = min(players, key=lambda t: t[1][3])
@@ -352,11 +396,12 @@ async def keen(context) -> None:
         star_time=time.strftime("%H:%M %d/%m", time.localtime(player[3])),
     )
     result += "```"
-    await context.send(result)
+    await send(context, result)
 
 
-@bot.hybrid_command(name="daily", help="Will give the daily leaderboard for specified day")
-async def daily(context, day: Optional[str] = None, year: int = CURRENT_YEAR, delta: bool = False) -> None:
+@bot.bridge_command(name="daily")
+async def daily(context: CommandContext, day: str | None = None, year: int = CURRENT_YEAR, delta: bool = False) -> None:
+    """Will give the daily leaderboard for specified day"""
     # The default day calculation cannot be in the function default value because the default
     # value is evaluated when the program is started, not when the function is called
     if day is None:
@@ -364,11 +409,11 @@ async def daily(context, day: Optional[str] = None, year: int = CURRENT_YEAR, de
         # So at 4.59AM UTC it will still show previous day's leaderboard
         day = str((datetime.datetime.today() - datetime.timedelta(hours=5)).day)
 
-    # Only respond if used in a channel containing CHANNEL_NAME
-    if CHANNEL_NAME not in context.channel.name:
+    if not await in_bot_channel(context):
         return
 
     logger.info(f"Daily leaderboard requested for day: {day} and year: {year}")
+    await context.defer()
     players = get_players(year)
 
     ranking = []
@@ -383,13 +428,9 @@ async def daily(context, day: Optional[str] = None, year: int = CURRENT_YEAR, de
         # Adds all the players which has stars the into respective lists
         for player_day in players_day:
             if "1" in player_day[4][day]:
-                first_star.append(
-                    (player_day[0], int(player_day[4][day]["1"]["get_star_ts"]))
-                )
+                first_star.append((player_day[0], int(player_day[4][day]["1"]["get_star_ts"])))
             if "2" in player_day[4][day]:
-                second_star.append(
-                    (player_day[0], int(player_day[4][day]["2"]["get_star_ts"]))
-                )
+                second_star.append((player_day[0], int(player_day[4][day]["2"]["get_star_ts"])))
 
         # Sorts the two lists on timestamps
         first_star.sort(key=lambda data: data[1])
@@ -422,59 +463,57 @@ async def daily(context, day: Optional[str] = None, year: int = CURRENT_YEAR, de
             max_points_len = len(str(max(final_table, key=lambda t: t[1])[1]))
             max_stars_len = len(str(max(final_table, key=lambda t: t[3])[3]))
 
-            for place, player in enumerate(final_table):
+            for place, row in enumerate(final_table):
                 ranking.append(
                     PLAYER_STR_FORMAT.format(
                         rank=place + 1,
-                        name=player[0],
+                        name=row[0],
                         name_pad=max_name_len,
-                        points=player[1],
+                        points=row[1],
                         points_pad=max_points_len,
-                        stars=player[3],
+                        stars=row[3],
                         stars_pad=max_stars_len,
-                        star_time=time.strftime(
-                            "%H:%M %d/%m", time.localtime(player[2])
-                        ),
+                        star_time=time.strftime("%H:%M %d/%m", time.localtime(row[2])),
                     )
                 )
     else:
-        deltas = []
-        for player in players:
-            if day in player[4] and "2" in player[4][day]:
+        deltas: list[DailyDelta] = []
+        for full_player in players:
+            if day in full_player[4] and "2" in full_player[4][day]:
                 deltas.append(
                     {
-                        "player": player,
+                        "player": full_player,
                         "score": 0,
-                        "delta": int(player[4][day]["2"]["get_star_ts"])
-                        - int(player[4][day]["1"]["get_star_ts"]),
+                        "delta": int(full_player[4][day]["2"]["get_star_ts"])
+                        - int(full_player[4][day]["1"]["get_star_ts"]),
                     }
                 )
 
         deltas.sort(key=lambda data: data["delta"])
-        for i, player in enumerate(deltas):
-            deltas[i]["score"] = (len(players) - i) * 2
+        for i, entry in enumerate(deltas):
+            entry["score"] = (len(players) - i) * 2
 
         if deltas:
             max_name_len = len(max(deltas, key=lambda t: len(t["player"][0]))["player"][0])
             max_delta_points_len = len(str(max(deltas, key=lambda t: t["score"])["score"]))
             max_delta_time_len = len(str(max(deltas, key=lambda t: t["delta"])["delta"]))
 
-            for place, player in enumerate(deltas):
+            for place, entry in enumerate(deltas):
                 ranking.append(
                     PLAYER_STR_FORMAT_DELTA_DAILY.format(
                         rank=place + 1,
-                        name=player["player"][0],
+                        name=entry["player"][0],
                         name_pad=max_name_len,
-                        delta_points=player["score"],
+                        delta_points=entry["score"],
                         delta_points_pad=max_delta_points_len,
-                        delta=pretty_time(player["delta"]),
+                        delta=pretty_time(entry["delta"]),
                         delta_pad=max_delta_time_len,
                     )
                 )
 
     if not ranking:
         result = "```No Scores for this day yet```"
-        await context.send(result)
+        await send(context, result)
     else:
         await output_leaderboard(
             context=context,
@@ -483,8 +522,9 @@ async def daily(context, day: Optional[str] = None, year: int = CURRENT_YEAR, de
         )
 
 
-@bot.hybrid_command(name="stars", help="Will give the time of completion of each star for specified day")
-async def stars(context, day: Optional[str] = None, year: int = CURRENT_YEAR) -> None:
+@bot.bridge_command(name="stars")
+async def stars(context: CommandContext, day: str | None = None, year: int = CURRENT_YEAR) -> None:
+    """Will give the time of completion of each star for specified day"""
     # The default day calculation cannot be in the function default value because the default
     # value is evaluated when the program is started, not when the function is called
     if day is None:
@@ -492,11 +532,11 @@ async def stars(context, day: Optional[str] = None, year: int = CURRENT_YEAR) ->
         # So at 4.59AM UTC it will still show previous day's leaderboard
         day = str((datetime.datetime.today() - datetime.timedelta(hours=5)).day)
 
-    # Only respond if used in a channel containing CHANNEL_NAME
-    if CHANNEL_NAME not in context.channel.name:
+    if not await in_bot_channel(context):
         return
 
     logger.info(f"Star time leaderboard requested for day: {day} and year: {year}")
+    await context.defer()
     players = get_players(year)
 
     # Goes through all the players checking if they have data for that day and if they do adding to players_days
@@ -527,31 +567,27 @@ async def stars(context, day: Optional[str] = None, year: int = CURRENT_YEAR) ->
     # Outputs data
     if not final_table:
         result = "```No Scores for this day yet```"
-        await context.send(result)
+        await send(context, result)
     else:
         # Get string lengths for the format string
         max_name_len = len(max(final_table, key=lambda t: len(t[0]))[0])
         max_points_len = len(str(max(final_table, key=lambda t: t[1])[1]))
         max_stars_len = len(str(max(final_table, key=lambda t: t[3])[3]))
         leaderboard = []
-        for place, player in enumerate(final_table):
+        for place, row in enumerate(final_table):
             leaderboard.append(
                 PLAYER_STR_FORMAT_NOPOINTS.format(
                     rank=place + 1,
-                    name=player[0],
+                    name=row[0],
                     name_pad=max_name_len,
-                    points=player[1],
+                    points=row[1],
                     points_pad=max_points_len,
-                    stars=player[3],
+                    stars=row[3],
                     stars_pad=max_stars_len,
-                    star_time=time.strftime("%H:%M %d/%m", time.localtime(player[2])),
+                    star_time=time.strftime("%H:%M %d/%m", time.localtime(row[2])),
                 )
             )
-        await output_leaderboard(
-            context=context,
-            leaderboard_lst=leaderboard,
-            title=f"Stars for day {day}, {year}:\n"
-        )
+        await output_leaderboard(context=context, leaderboard_lst=leaderboard, title=f"Stars for day {day}, {year}:\n")
 
 
 bot.run(TOKEN)

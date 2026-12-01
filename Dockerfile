@@ -4,7 +4,6 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /bin/uv
 
 WORKDIR /app
 
-# Use the image's own Python and don't keep uv's download cache in the image
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_NO_CACHE=1 \
